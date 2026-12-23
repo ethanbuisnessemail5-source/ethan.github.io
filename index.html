@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Ape Balloons</title>
+<script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+<script>
+// Solid things: centre (x,y,z) and size (w,h,d). The first one is the floor.
+const SOLIDS = [
+  [0,-0.5,0, 30,1,30],
+  [0,0.5,-4, 2,1,2],
+  [3,1,-6, 2,2,2],
+  [-4,0.75,-3, 1.5,1.5,1.5],
+  [0,1.5,-10, 4,3,1]
+];
+const ARM = 1.5;      // arm length multiplier
+const BOOST = 1.1;    // jump strength
+const MAX_SPEED = 7;
+
+// If point p is inside a solid, return the nearest point outside it
+function pushOut(p, r) {
+  for (const s of SOLIDS) {
+    const d = [p.x - s[0], p.y - s[1], p.z - s[2]];
+    const gap = d.map((v, i) => s[i+3] / 2 + r - Math.abs(v));
+    if (gap.every(g => g > 0)) {
+      const i = gap.indexOf(Math.min(...gap));
+      const out = p.clone();
+      out.setComponent(i, s[i] + Math.sign(d[i] || 1) * (s[i+3] / 2 + r));
+      return out;
+    }
+  }
+  return null;
+}
+
+AFRAME.registerComponent('ape', {
+  init() {
+    const T = THREE, scene = this.el.sceneEl.object3D;
+    const fur = new T.MeshLambertMaterial({color: '#1f8a8a'});
+    const skin = new T.MeshLambertMaterial({color: '#f2b880'});
+    const ball = (r, m, parent) => {
+      const b = new T.Mesh(new T.SphereGeometry(r, 12, 10), m);
+      parent.add(b); return b;
+    };
+    this.body = new T.Group(); scene.add(this.body);
+    ball(0.22, fur, this.body).scale.set(1.2, 1.3, 0.8);
+    const belly = ball(0.16, skin, this.body);
+    belly.position.set(0, -0.03, -0.11); belly.scale.z = 0.5;
+
+    this.hands = ['#leftHand', '#rightHand'].map((id, n) => {
+      const mitt = new T.Group(); scene.add(mitt);
+      ball(0.09, skin, mitt).scale.set(1, 0.7, 1.1);
+      for (let f = -1; f <= 1; f++) ball(0.035, skin, mitt).position.set(f * 0.055, 0, -0.1);
+      const arm = new T.Mesh(new T.CylinderGeometry(0.055, 0.07, 1, 8), fur);
+      scene.add(arm);
+      return {ctrl: document.querySelector(id), mitt, arm, side: n ? 1 : -1, anchor: null};
+    });
+    this.vel = new T.Vector3();
+  },
+
+  tick(time, ms) {
+    const T = THREE, rig = this.el.object3D, dt = Math.min(ms / 1000, 0.05);
+    if (!dt) return;
+    const vr = this.el.sceneEl.is('vr-mode');
+    const cam = document.querySelector('#head').object3D;
+    const before = rig.position.clone();
+
+    if (vr) {
+      this.vel.y -= 9.8 * dt;
+      rig.position.addScaledVector(this.vel, dt);
+    }
+
+    const head = cam.getWorldPosition(new T.Vector3());
+    const look = cam.getWorldDirection(new T.Vector3()).negate();
+    const yaw = Math.atan2(-look.x, -look.z);
+    const turn = new T.Quaternion().setFromAxisAngle(new T.Vector3(0,1,0), yaw);
+    const fix = new T.Vector3();
+    let holding = 0;
+
+    for (const h of this.hands) {
+      h.shoulder = new T.Vector3(h.side * 0.22, -0.25, 0.05).applyQuaternion(turn).add(head);
+      if (vr) {
+        const c = h.ctrl.object3D.getWorldPosition(new T.Vector3());
+        h.pos = c.sub(h.shoulder).multiplyScalar(ARM).add(h.shoulder);
+      } else {
+        h.pos = new T.Vector3(h.side * 0.35, -0.55, -0.5).applyQuaternion(turn).add(head);
+      }
+      if (h.anchor && !pushOut(h.pos, 0.11)) h.anchor = null;   // lifted off
+      if (!h.anchor) h.anchor = pushOut(h.pos, 0.08);           // new grab
+      if (h.anchor) { fix.add(h.anchor).sub(h.pos); holding++; }
+    }
+
+    if (vr) {
+      if (holding) {
+        fix.divideScalar(holding);
+        rig.position.add(fix);
+        this.vel.copy(rig.position).sub(before).divideScalar(dt)
+          .multiplyScalar(BOOST).clampLength(0, MAX_SPEED);
+      }
+      const onFloor = Math.abs(rig.position.x) < 15 && Math.abs(rig.position.z) < 15;
+      if (onFloor && rig.position.y <= 0 && rig.position.y > -1) {
+        rig.position.y = 0;
+        this.vel.y = Math.max(0, this.vel.y);
+        if (!holding) this.vel.multiplyScalar(0.9);
+      }
+      if (rig.position.y < -10) { rig.position.set(0,0,0); this.vel.set(0,0,0); }
+    }
+
+    const moved = rig.position.clone().sub(before);
+    if (!vr) moved.set(0,0,0);
+    const shift = vr && holding ? fix : new T.Vector3();
+    this.body.position.copy(head).add(shift);
+    this.body.position.y -= 0.45;
+    this.body.quaternion.copy(turn);
+
+    const up = new T.Vector3(0,1,0);
+    for (const h of this.hands) {
+      h.shoulder.add(shift);
+      h.mitt.position.copy(h.anchor || h.pos.add(shift));
+      h.mitt.quaternion.copy(turn);
+      const span = h.mitt.position.clone().sub(h.shoulder);
+      h.arm.position.copy(h.shoulder).addScaledVector(span, 0.5);
+      h.arm.scale.y = span.length();
+      h.arm.quaternion.setFromUnitVectors(up, span.normalize());
+    }
+  }
+});
+
+let score = 0;
+AFRAME.registerComponent('balloon', {
+  init() { this.move(); },
+  move() {
+    this.el.object3D.position.set(Math.random()*12 - 6, Math.random()*2.5 + 0.8, -Math.random()*8 - 1);
+  },
+  tick() {
+    const ape = document.querySelector('#rig').components.ape;
+    const touched = ape.hands.some(h => h.mitt.position.distanceTo(this.el.object3D.position) < 0.38);
+    if (touched) {
+      document.querySelector('#score').setAttribute('value', 'Score: ' + (++score));
+      this.move();
+    }
+  }
+});
+
+window.addEventListener('DOMContentLoaded', () => {
+  const scene = document.querySelector('a-scene');
+  SOLIDS.forEach((s, i) => {
+    const box = document.createElement('a-box');
+    box.setAttribute('position', `${s[0]} ${s[1]} ${s[2]}`);
+    box.setAttribute('width', s[3]);
+    box.setAttribute('height', s[4]);
+    box.setAttribute('depth', s[5]);
+    box.setAttribute('color', i ? '#8b5a2b' : '#4c9a2a');
+    scene.appendChild(box);
+  });
+});
+</script>
+</head>
+<body>
+<a-scene>
+  <a-entity id="rig" ape>
+    <a-entity id="head" camera look-controls position="0 1.6 0"></a-entity>
+    <a-entity id="leftHand" meta-touch-controls="hand: left; model: false"></a-entity>
+    <a-entity id="rightHand" meta-touch-controls="hand: right; model: false"></a-entity>
+  </a-entity>
+
+  <a-sphere balloon radius="0.3" color="red"></a-sphere>
+  <a-sphere balloon radius="0.3" color="yellow"></a-sphere>
+  <a-sphere balloon radius="0.3" color="purple"></a-sphere>
+  <a-text id="score" value="Score: 0" align="center" position="0 3.6 -9" scale="4 4 4"></a-text>
+  <a-sky color="#87ceeb"></a-sky>
+</a-scene>
+</body>
+</html>
